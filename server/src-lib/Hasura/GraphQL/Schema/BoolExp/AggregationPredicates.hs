@@ -1,4 +1,5 @@
 {-# LANGUAGE ApplicativeDo #-}
+{-# LANGUAGE TemplateHaskellQuotes #-}
 
 -- | This module defines the schema aspect of the default implementation of
 -- aggregation predicates.
@@ -12,6 +13,7 @@ module Hasura.GraphQL.Schema.BoolExp.AggregationPredicates
   )
 where
 
+import Control.Monad.Memoize qualified as Memoize
 import Data.Functor.Compose
 import Data.Has (getter)
 import Data.List.NonEmpty qualified as NE
@@ -86,61 +88,76 @@ defaultAggregationPredicatesParser aggFns ti = runMaybeT do
 
           -- We only make a field for aggregations over a relation if at least
           -- some aggregation predicates are callable.
-          relAggregateField rel (C.fromCustomName relGqlName) typeGqlName tCase rowPermissions
-            -- We only return an InputFieldsParser for aggregation predicates,
-            -- if we parse at least one aggregation predicate
-            <$> (collectOptionalFieldsNE . succeedingBranchesNE)
-              ( aggregationFunctions <&> \FunctionSignature {..} -> do
-                  let relFunGqlName = mkRelationFunctionIdentifier typeGqlName fnGQLName
-                  aggPredicateField fnGQLName typeGqlName tCase <$> unfuse do
-                    aggPredArguments <-
-                      -- We only include an aggregation predicate if we are able to
-                      -- access columns all its arguments. This might fail due to
-                      -- permissions or due to no columns of suitable types
-                      -- existing on the table.
-                      case fnArguments of
-                        ArgumentsStar ->
-                          maybe AggregationPredicateArgumentsStar AggregationPredicateArguments
-                            . nonEmpty
-                            <$> fuse (fieldOptionalDefault Name._arguments Nothing [] . P.list <$> fails (tableSelectColumnsEnum relTable))
-                        SingleArgument typ ->
-                          AggregationPredicateArguments
-                            . (NE.:| [])
-                            <$> fuse
-                              ( P.field Name._arguments Nothing
-                                  <$> fails (tableSelectColumnsPredEnum (== (ColumnScalar typ)) relFunGqlName relTable)
-                              )
-                        Arguments args ->
-                          AggregationPredicateArguments
-                            <$> fuse
-                              ( P.field Name._arguments Nothing
-                                  . P.object (applyFieldNameCaseIdentifier tCase (mkRelationFunctionArgumentsFieldName typeGqlName fnGQLName)) Nothing
-                                  <$> collectFieldsNE
-                                    ( args `for` \ArgumentSignature {..} ->
-                                        P.field argName Nothing <$> fails (tableSelectColumnsPredEnum (== (ColumnScalar argType)) relFunGqlName relTable)
-                                    )
-                              )
+          --
+          -- The input object only depends on the target table, so it is built
+          -- once per table; see Note [Sharing aggregation predicate objects].
+          predicatesObject <-
+            MaybeT
+              $ Memoize.memoizeOn 'defaultAggregationPredicatesParser (_siName sourceInfo, relTableName)
+              $ runMaybeT
+              $ relAggregateObject typeGqlName tCase
+              -- We only return an InputFieldsParser for aggregation predicates,
+              -- if we parse at least one aggregation predicate
+              <$> (collectOptionalFieldsNE . succeedingBranchesNE)
+                ( aggregationFunctions <&> \FunctionSignature {..} -> do
+                    let relFunGqlName = mkRelationFunctionIdentifier typeGqlName fnGQLName
+                    aggPredicateField fnGQLName typeGqlName tCase <$> unfuse do
+                      aggPredArguments <-
+                        -- We only include an aggregation predicate if we are able to
+                        -- access columns all its arguments. This might fail due to
+                        -- permissions or due to no columns of suitable types
+                        -- existing on the table.
+                        case fnArguments of
+                          ArgumentsStar ->
+                            maybe AggregationPredicateArgumentsStar AggregationPredicateArguments
+                              . nonEmpty
+                              <$> fuse (fieldOptionalDefault Name._arguments Nothing [] . P.list <$> fails (tableSelectColumnsEnum relTable))
+                          SingleArgument typ ->
+                            AggregationPredicateArguments
+                              . (NE.:| [])
+                              <$> fuse
+                                ( P.field Name._arguments Nothing
+                                    <$> fails (tableSelectColumnsPredEnum (== (ColumnScalar typ)) relFunGqlName relTable)
+                                )
+                          Arguments args ->
+                            AggregationPredicateArguments
+                              <$> fuse
+                                ( P.field Name._arguments Nothing
+                                    . P.object (applyFieldNameCaseIdentifier tCase (mkRelationFunctionArgumentsFieldName typeGqlName fnGQLName)) Nothing
+                                    <$> collectFieldsNE
+                                      ( args `for` \ArgumentSignature {..} ->
+                                          P.field argName Nothing <$> fails (tableSelectColumnsPredEnum (== (ColumnScalar argType)) relFunGqlName relTable)
+                                      )
+                                )
 
-                    aggPredDistinct <- fuse $ return $ fieldOptionalDefault Name._distinct Nothing False P.boolean
-                    let aggPredFunctionName = fnName
-                    aggPredPredicate <- fuse $ P.field Name._predicate Nothing <$> lift (comparisonExps @b (ColumnScalar fnReturnType))
-                    aggPredFilter <- fuse $ P.fieldOptional Name._filter Nothing <$> lift (tableBoolExp relTable)
-                    pure $ AggregationPredicate {..}
-              )
+                      aggPredDistinct <- fuse $ return $ fieldOptionalDefault Name._distinct Nothing False P.boolean
+                      let aggPredFunctionName = fnName
+                      aggPredPredicate <- fuse $ P.field Name._predicate Nothing <$> lift (comparisonExps @b (ColumnScalar fnReturnType))
+                      aggPredFilter <- fuse $ P.fieldOptional Name._filter Nothing <$> lift (tableBoolExp relTable)
+                      pure $ AggregationPredicate {..}
+                )
+          pure $ relAggregateField rel (C.fromCustomName relGqlName) tCase rowPermissions predicatesObject
   where
     -- Input field of the aggregation predicates for one array relation.
     relAggregateField ::
       RelInfo b ->
       C.GQLNameIdentifier ->
-      C.GQLNameIdentifier ->
       NamingCase ->
       (IR.AnnBoolExp b (UnpreparedValue b)) ->
-      (InputFieldsParser n [AggregationPredicate b (UnpreparedValue b)]) ->
+      Parser 'Input n (AggregationPredicate b (UnpreparedValue b)) ->
       (InputFieldsParser n (Maybe (AggregationPredicatesImplementation b (UnpreparedValue b))))
-    relAggregateField rel relGqlName typeGqlName tCase rowPermissions =
+    relAggregateField rel relGqlName tCase rowPermissions =
       P.fieldOptional (applyFieldNameCaseIdentifier tCase (mkTableAggregateTypeName relGqlName)) Nothing
-        . P.object (applyTypeNameCaseIdentifier tCase typeGqlName) Nothing
         . fmap (AggregationPredicatesImplementation rel rowPermissions)
+
+    -- Input object of the aggregation predicates over one table.
+    relAggregateObject ::
+      C.GQLNameIdentifier ->
+      NamingCase ->
+      (InputFieldsParser n [AggregationPredicate b (UnpreparedValue b)]) ->
+      Parser 'Input n (AggregationPredicate b (UnpreparedValue b))
+    relAggregateObject typeGqlName tCase =
+      P.object (applyTypeNameCaseIdentifier tCase typeGqlName) Nothing
         . ( `P.bindFields`
               \case
                 [predicate] -> pure predicate
@@ -203,6 +220,21 @@ defaultAggregationPredicatesParser aggFns ti = runMaybeT do
     fieldOptionalDefault ::
       forall k a. ('Input P.<: k) => G.Name -> Maybe G.Description -> a -> Parser k n a -> InputFieldsParser n a
     fieldOptionalDefault n d a p = fromMaybe a <$> P.fieldOptional n d p
+
+{- Note [Sharing aggregation predicate objects]
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+For every array relationship @rel@ from a table @s@ to a table @t@, the
+@s_bool_exp@ input object gets a field @rel_aggregate: t_aggregate_bool_exp@. The input
+object @t_aggregate_bool_exp@ (with @count@, @bool_and@, ... and their
+arguments, @filter@ and @predicate@) only depends on @t@: the relationship
+and the row permissions of @t@ only matter for the value the field parses
+to, which 'relAggregateField' adds with 'fmap' outside the object.
+
+So the object is memoized per source and target table. Without that it was
+built and kept once per array relationship pointing at @t@ (dozens of times
+for a table that many tables point at), and type collection then had to
+compare all those copies of the same type.
+-}
 
 data FunctionSignature (b :: BackendType) = FunctionSignature
   { fnName :: Text,
