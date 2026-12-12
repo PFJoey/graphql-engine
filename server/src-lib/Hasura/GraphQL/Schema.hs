@@ -161,8 +161,12 @@ buildGQLContext
     -- but that isn't really acheivable (see mono #3829). NOTE: the admin role
     -- will still be a bottleneck here, even on huge_schema which has many
     -- roles.
+    --
+    -- See Note [Sharing parsers between roles]
+    sharedMemo <- newSharedMemo
     let buildHasuraRoleContext role =
           buildRoleContext
+            sharedMemo
             (sqlGen, functionPermissions)
             sources
             allRemoteSchemas
@@ -304,6 +308,7 @@ buildSchemaOptions
 buildRoleContext ::
   forall m.
   (MonadError QErr m, MonadIO m) =>
+  SharedMemo ->
   (SQLGenCtx, Options.InferFunctionPermissions) ->
   SourceCache ->
   HashMap RemoteSchemaName (RemoteSchemaCtx, MetadataObject) ->
@@ -315,7 +320,7 @@ buildRoleContext ::
   ApolloFederationStatus ->
   Maybe SchemaRegistryContext ->
   m RoleContextValue
-buildRoleContext options sources remotes actions customTypes role remoteSchemaPermsCtx expFeatures apolloFederationStatus mSchemaRegistryContext = do
+buildRoleContext sharedMemo options sources remotes actions customTypes role remoteSchemaPermsCtx expFeatures apolloFederationStatus mSchemaRegistryContext = do
   let schemaOptions = buildSchemaOptions options expFeatures
       schemaContext =
         SchemaContext
@@ -329,7 +334,7 @@ buildRoleContext options sources remotes actions customTypes role remoteSchemaPe
               IncludeRemoteSourceRelationship
           )
           role
-  runMemoizeT $ do
+  runMemoizeTShared sharedMemo $ do
     -- build all sources (`apolloFedTableParsers` contains all the parsers and
     -- type names, which are eligible for the `_Entity` Union)
     (sourcesQueryFields, sourcesMutationFrontendFields, sourcesMutationBackendFields, sourcesSubscriptionFields, apolloFedTableParsers) <-
