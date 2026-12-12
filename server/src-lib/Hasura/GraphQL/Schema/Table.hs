@@ -19,6 +19,7 @@ module Hasura.GraphQL.Schema.Table
 where
 
 import Control.Lens ((^?))
+import Control.Monad.Memoize qualified as Memoize
 import Data.Has
 import Data.HashMap.Strict qualified as HashMap
 import Data.HashSet qualified as Set
@@ -251,7 +252,7 @@ tableSelectFields ::
 tableSelectFields tableInfo = do
   sourceInfo :: SourceInfo b <- asks getter
   -- See Note [Memoizing tableSelectFields]
-  P.memoizeOn 'tableSelectFields (_siName sourceInfo, tableInfoName tableInfo) do
+  Memoize.memoizeOn 'tableSelectFields (_siName sourceInfo, tableInfoName tableInfo) do
     roleName <- retrieve scRole
     let tableFields = _tciFieldInfoMap . _tiCoreInfo $ tableInfo
         permissions = tableSelectPermissions roleName tableInfo
