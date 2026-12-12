@@ -164,8 +164,11 @@ buildGQLContext
     --
     -- NOTE: formerly this used 'forConcurrentlyEIO 10' for unclear reasons.
     capabilities <- liftIO getNumCapabilities
+    -- See Note [Sharing parsers between roles]
+    sharedMemo <- newSharedMemo
     let buildHasuraRoleContext role =
           buildRoleContext
+            sharedMemo
             (sqlGen, functionPermissions)
             sources
             allRemoteSchemas
@@ -307,6 +310,7 @@ buildSchemaOptions
 buildRoleContext ::
   forall m.
   (MonadError QErr m, MonadIO m) =>
+  SharedMemo ->
   (SQLGenCtx, Options.InferFunctionPermissions) ->
   SourceCache ->
   HashMap RemoteSchemaName (RemoteSchemaCtx, MetadataObject) ->
@@ -318,7 +322,7 @@ buildRoleContext ::
   ApolloFederationStatus ->
   Maybe SchemaRegistryContext ->
   m RoleContextValue
-buildRoleContext options sources remotes actions customTypes role remoteSchemaPermsCtx expFeatures apolloFederationStatus mSchemaRegistryContext = do
+buildRoleContext sharedMemo options sources remotes actions customTypes role remoteSchemaPermsCtx expFeatures apolloFederationStatus mSchemaRegistryContext = do
   let schemaOptions = buildSchemaOptions options expFeatures
       schemaContext =
         SchemaContext
@@ -334,7 +338,7 @@ buildRoleContext options sources remotes actions customTypes role remoteSchemaPe
           role
       -- See Note [Sharing the backend-only schema]
       separateBackendSchema = needsSeparateBackendSchema role sources
-  runMemoizeT $ do
+  runMemoizeTShared sharedMemo $ do
     -- build all sources (`apolloFedTableParsers` contains all the parsers and
     -- type names, which are eligible for the `_Entity` Union)
     (sourcesQueryFields, sourcesMutationFrontendFields, sourcesMutationBackendFields, sourcesSubscriptionFields, apolloFedTableParsers) <-
