@@ -27,6 +27,7 @@ module Hasura.GraphQL.Schema.Select
 where
 
 import Control.Lens hiding (index)
+import Control.Monad.Memoize qualified as Memoize
 import Data.Aeson qualified as J
 import Data.Aeson.Key qualified as K
 import Data.Aeson.Types qualified as J
@@ -315,17 +316,17 @@ defaultSelectTableAggregate tableInfo fieldName description = runMaybeT $ do
 -- aggregate field over it (the root field and one per array relationship);
 -- see Note [Sharing table aggregate selection sets].
 tableAggregateSelectionSet ::
-  forall b r m.
-  (MonadBuildSchema b r m, BackendTableSelectSchema b) =>
+  forall b r m n.
+  (MonadBuildSchema b r m n, BackendTableSelectSchema b) =>
   XNodesAgg b ->
   -- | the @nodes@ parser, i.e. 'tableSelectionList' of the table
-  Parser 'Output (AnnotatedFields b) ->
+  Parser 'Output n (AnnotatedFields b) ->
   TableInfo b ->
   SchemaT
     r
     m
-    ( InputFieldsParser (SelectArgs b),
-      Parser 'Output (IR.TableAggregateFieldsG b (IR.RemoteRelationshipField IR.UnpreparedValue) (IR.UnpreparedValue b))
+    ( InputFieldsParser n (SelectArgs b),
+      Parser 'Output n (IR.TableAggregateFieldsG b (IR.RemoteRelationshipField IR.UnpreparedValue) (IR.UnpreparedValue b))
     )
 tableAggregateSelectionSet xNodesAgg nodesParser tableInfo = do
   sourceInfo :: SourceInfo b <- asks getter
@@ -334,7 +335,7 @@ tableAggregateSelectionSet xNodesAgg nodesParser tableInfo = do
       customization = _siCustomization sourceInfo
       tCase = _rscNamingConvention customization
       mkTypename = runMkTypename $ _rscTypeNames customization
-  P.memoizeOn 'tableAggregateSelectionSet (sourceName, tableName) do
+  Memoize.memoizeOn 'tableAggregateSelectionSet (sourceName, tableName) do
     tableGQLName <- getTableIdentifierName tableInfo
     tableArgsParser <- tableArguments tableInfo
     aggregateParser <- tableAggregationFields tableInfo
